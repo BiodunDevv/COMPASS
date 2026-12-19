@@ -1,18 +1,56 @@
 "use client";
+/* eslint-disable react-hooks/set-state-in-effect */
 
 import { useState, useCallback, useEffect } from "react";
-import type { Conversation, Message, FeedbackRating } from "@/lib/types";
+import type {
+  Conversation,
+  Message,
+  FeedbackRating,
+  LanguageCode,
+} from "@/lib/types";
+import { DEFAULT_LANGUAGE } from "@/lib/constants";
 import { useLocalStorage } from "./use-local-storage";
+import { toast } from "sonner";
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
 const API_URL =
-  process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:5000";
+  process.env.NEXT_PUBLIC_API_URL ||
+  (typeof window !== "undefined" && window.location.hostname === "localhost"
+    ? "http://localhost:5000"
+    : "");
+
+// Render's free tier spins the backend down after ~15 min idle, so the first
+// request can take up to ~60s to wake it. Give each attempt a generous timeout
+// and retry the "service waking" responses (502/503/504) Render returns.
+const REQUEST_TIMEOUT_MS = 60_000;
+const MAX_RETRIES = 2;
+const RETRY_BASE_DELAY_MS = 1_500;
+
+// HTTP statuses Render/proxies return while a cold-starting service is not ready.
+const COLD_START_STATUSES = new Set([502, 503, 504]);
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // ─── Utility ─────────────────────────────────────────────────────────────────
 
 function generateId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+}
+
+// Fire-and-forget ping to wake a sleeping backend as soon as the app loads,
+// so it's likely awake by the time the user sends their first message.
+async function warmUpBackend(): Promise<void> {
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    await fetch(`${API_URL}/health`, {
+      method: "GET",
+      signal: controller.signal,
+    }).finally(() => clearTimeout(timeout));
+  } catch {
+    // Ignore — this is only a best-effort wake-up.
+  }
 }
 
 function generateTitle(content: string): string {
@@ -35,24 +73,87 @@ interface ApiResponse {
   error?: string;
 }
 
+// A genuine application-level HTTP error (4xx/5xx) that should NOT be retried,
+// as opposed to a transient cold-start/network failure.
+class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 async function callChatApi(
   message: string,
   sessionId: string,
+  language: LanguageCode,
 ): Promise<ApiResponse> {
-  const res = await fetch(`${API_URL}/send`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    // session_id ties this call to a specific conversation context in Flask
-    body: JSON.stringify({ message, session_id: sessionId }),
-    credentials: "include",   // send cookies (Flask session fallback)
-  });
-
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`API returned ${res.status}: ${text}`);
+  // Build the request body. Always send the input language hint; when the user
+  // picked a specific language (not "auto"), also force the reply language so
+  // Yoruba/Pidgin users get replies back in their language.
+  const body: Record<string, string> = {
+    message,
+    session_id: sessionId,
+    language,
+  };
+  if (language !== "auto") {
+    body.reply_language = language;
   }
 
-  return res.json() as Promise<ApiResponse>;
+  let lastError: unknown;
+
+  // Retry the cold-start cases (timeout, network drop, 502/503/504) so a
+  // sleeping Render backend that wakes mid-request still gets answered.
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+    try {
+      const res = await fetch(`${API_URL}/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        // session_id ties this call to a specific conversation context in Flask
+        body: JSON.stringify(body),
+        credentials: "include", // send cookies (Flask session fallback)
+        signal: controller.signal,
+      });
+
+      // Backend still waking — retry instead of surfacing an error.
+      if (COLD_START_STATUSES.has(res.status)) {
+        throw new Error(`backend waking (${res.status})`);
+      }
+
+      if (!res.ok) {
+        // A real application error (400/429/500…) — don't retry these.
+        let errMsg = `Server error (${res.status})`;
+        try {
+          const data = await res.json();
+          if (data && (data.reply || data.error)) {
+            errMsg = data.reply || data.error;
+          }
+        } catch {
+          const text = await res.text().catch(() => "");
+          if (text) errMsg = text;
+        }
+        throw new ApiError(errMsg, res.status);
+      }
+
+      return (await res.json()) as ApiResponse;
+    } catch (err) {
+      lastError = err;
+      // Don't retry genuine 4xx/5xx app errors — only cold-start/network ones.
+      if (err instanceof ApiError) throw err;
+      if (attempt < MAX_RETRIES) {
+        await sleep(RETRY_BASE_DELAY_MS * (attempt + 1)); // linear backoff
+        continue;
+      }
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Request failed after retries");
 }
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────
@@ -61,11 +162,13 @@ export function useChat() {
   const storage = useLocalStorage();
 
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [showCrisisDialog, setShowCrisisDialog] = useState(false);
   const [activeConversationId, setActiveConversationId] = useState<
     string | null
   >(null);
   const [isTyping, setIsTyping] = useState(false);
   const [initialized, setInitialized] = useState(false);
+  const [language, setLanguageState] = useState<LanguageCode>(DEFAULT_LANGUAGE);
 
   // Load from localStorage on mount
   useEffect(() => {
@@ -74,8 +177,21 @@ export function useChat() {
     if (saved.length > 0) {
       setActiveConversationId(saved[0].id);
     }
+    setLanguageState(storage.getLanguage());
     setInitialized(true);
+    // Wake a possibly-sleeping backend now, so it's ready by send time.
+    void warmUpBackend();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Language preference (persisted) ──────────────────────────────────────────
+
+  const setLanguage = useCallback(
+    (next: LanguageCode) => {
+      setLanguageState(next);
+      storage.setLanguage(next);
+    },
+    [storage],
+  );
 
   // ── Derived state ──────────────────────────────────────────────────────────
 
@@ -186,7 +302,7 @@ export function useChat() {
 
       // Call Flask API and append bot reply
       const sessionId = convoId; // Each conversation = isolated session context
-      callChatApi(content.trim(), sessionId)
+      callChatApi(content.trim(), sessionId, language)
         .then((data) => {
           const botMsg: Message = {
             id: generateId(),
@@ -196,6 +312,37 @@ export function useChat() {
             emotion: data.emotion ?? undefined,
             confidence: data.confidence ?? undefined,
           };
+
+          // ─── Crisis & Depression detection ──────────────────────────────────
+          const isSuicidal = data.emotion === "suicidal";
+          const isSevereDepression = data.emotion === "depression" && typeof data.confidence === "number" && data.confidence >= 0.65;
+
+          if (isSuicidal) {
+            // Self-harm / suicidal is highly critical -> Open the Modal immediately AND show an urgent Toast
+            setShowCrisisDialog(true);
+            toast.error("Critical Safety Notice", {
+              description: "Thoughts of self-harm detected. Please reach out to emergency services or a crisis line immediately.",
+              duration: 15000,
+              action: {
+                label: "Call Hotlines",
+                onClick: () => setShowCrisisDialog(true),
+              },
+            });
+            // Automatically launch device dialer to dial the primary crisis line (NSPI)
+            if (typeof window !== "undefined") {
+              window.location.href = "tel:08007842433";
+            }
+          } else if (isSevereDepression) {
+            // Depression with high confidence -> Show warning Toast with quick helpline access
+            toast.warning("Support Resources Available", {
+              description: "You seem to be going through a difficult time. You don't have to carry this alone.",
+              duration: 10000,
+              action: {
+                label: "Get Support",
+                onClick: () => setShowCrisisDialog(true),
+              },
+            });
+          }
 
           setConversations((prev) => {
             const copy = prev.map((c) =>
@@ -213,12 +360,27 @@ export function useChat() {
         })
         .catch((err) => {
           console.error("[COMPASS] API error:", err);
-          // Show a friendly error message in chat instead of crashing
+          
+          let displayMsg = "I couldn't reach the server just now — it may be waking up from sleep, which can take up to a minute on the free tier. Please send your message again in a moment. 🔌";
+          
+          if (err instanceof ApiError) {
+            if (err.status === 429) {
+              displayMsg = `Rate Limit Exceeded: ${err.message} ⏳ Please wait a moment before trying again.`;
+            } else if (err.status === 400) {
+              displayMsg = `Invalid Input: ${err.message} ⚠️`;
+            } else if (err.status === 500) {
+              displayMsg = "The server encountered an error processing your request. Please try again shortly. 🛠️";
+            } else {
+              displayMsg = `${err.message}`;
+            }
+          } else if (err instanceof TypeError && err.message.toLowerCase().includes("fetch")) {
+            displayMsg = "Connection failed. This might be due to a CORS policy block (missing allowed origin) or the server being offline. Please check your console log. 🌐";
+          }
+          
           const errMsg: Message = {
             id: generateId(),
             role: "assistant",
-            content:
-              "I'm having trouble connecting right now. Please make sure the backend is running and try again. 🔌",
+            content: displayMsg,
             timestamp: Date.now(),
           };
           setConversations((prev) => {
@@ -235,7 +397,7 @@ export function useChat() {
           setIsTyping(false);
         });
     },
-    [activeConversationId, conversations, persist, storage],
+    [activeConversationId, conversations, persist, storage, language],
   );
 
   // ── Feedback ───────────────────────────────────────────────────────────────
@@ -276,5 +438,9 @@ export function useChat() {
     sendMessage,
     submitFeedback,
     renameConversation,
+    language,
+    setLanguage,
+    showCrisisDialog,
+    setShowCrisisDialog,
   };
 }
